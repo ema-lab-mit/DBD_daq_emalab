@@ -647,6 +647,265 @@ class ParkController(threading.Thread):
             self.state.park_target = self.target_wn
 
     def run(self):
+        if str(self.cfg.get("park_mode", "catch")) == "catch":
+            return self._run_catch()
+        return self._run_classic()
+
+    # ------------------------------------------------------------------
+    # 2026-12-01 catch-and-retry park (Jackson: "move in controllable steps and
+    # infer when to stop so it lands in the right place").
+    # Survey data (Nov 2-20, 0.0005 u/s) show the grating does NOT follow the
+    # motor: it sticks 40-70 % of the time and moves in random 0.2-0.45 cm-1
+    # slips whose stopping points differ every pass (stick-slip, not laser mode
+    # hops). No commanded step can be aimed to +/-0.03. So instead:
+    #   * always approach from the smooth side (preferred_wn_dir), starting
+    #     park_backoff_cm before the target;
+    #   * move the stage CONTINUOUSLY (park_creep_v, faster park_creep_v_fast
+    #     while further than park_near_cm) and watch every fresh wavemeter value;
+    #   * the moment one lands in the deadband, stop the stage (MOV(qPOS())):
+    #     right after a slip the drive holds little strain, so it stays there;
+    #   * a slip past the band -> stop, back off below again, retry;
+    #   * in the band: no moves at all; re-act only after park_settle_wait of
+    #     continuous out-of-band time.
+    def _fresh(self, after_t: float, timeout: float = 10.0):
+        """Next wavemeter value newer than after_t -> (wn, t), or (None, None)
+        on timeout / stop / frozen wavemeter."""
+        t_end = time.time() + timeout
+        while not self.stop_event.is_set() and time.time() < t_end:
+            with self.state.lock:
+                t, wn, stale = self.state.wn_change_t, self.state.wn, self.state.wm_stale
+            if stale:
+                return None, None
+            if t > after_t and np.isfinite(wn):
+                return float(wn), t
+            self.stop_event.wait(0.05)
+        return None, None
+
+    def _avg_fresh(self, n: int, timeout: float = 15.0):
+        vals, t = [], time.time()
+        t_end = t + timeout
+        while len(vals) < n and time.time() < t_end:
+            w, t2 = self._fresh(t, max(0.1, t_end - time.time()))
+            if w is None:
+                return None
+            vals.append(w)
+            t = t2
+        return float(np.mean(vals)) if vals else None
+
+    def _halt(self):
+        try:
+            self.laser.MOV(float(self.laser.qPOS()))
+        except Exception as e:
+            print(f"[Park] halt failed: {e}")
+
+    def _wait_stage(self, tgt_pos: float, timeout: float = 90.0):
+        t0, last_p, still = time.time(), None, 0
+        while not self.stop_event.is_set() and time.time() - t0 < timeout:
+            try:
+                p = float(self.laser.qPOS())
+            except Exception:
+                p = None
+            if p is not None and abs(p - tgt_pos) < 2e-4:
+                return
+            if p is not None and last_p is not None and abs(p - last_p) < 2e-5:
+                still += 1
+                if still >= 4:
+                    return
+            else:
+                still = 0
+            last_p = p
+            self.stop_event.wait(0.3)
+
+    def _set_vel(self, v: float) -> float:
+        """VEL with the controller's floor: it REFUSES velocities below ~0.001
+        u/s (returns False) and then keeps the previous one (2026-12-02: the
+        catch park asked for 0.0005, kept 0.002, and every "slow" creep ran at
+        0.42 cm-1/s). Returns the velocity actually in force (best guess)."""
+        try:
+            if self.laser.VEL(v):
+                return v
+        except Exception as e:
+            print(f"[Park] VEL {v} failed: {e}")
+        fb = float(self.cfg.get("stage_velocity", 0.001))
+        try:
+            if fb != v and self.laser.VEL(fb):
+                print(f"[Park] VEL {v} refused -> {fb}")
+                return fb
+        except Exception:
+            pass
+        print(f"[Park] VEL {v} refused and fallback failed - velocity unknown")
+        return v
+
+    def _look(self, n: int, target: float, timeout: float = 15.0):
+        """Average of n fresh wavemeter values, or None (stop / frozen) or
+        ('bad', value) when a value is implausible (2026-12-01 the WLM read
+        10000-29000 cm-1 for minutes and the park chased it 40 times)."""
+        sane = float(self.cfg.get("park_sane_cm", 20.0))
+        jump_bad = float(self.cfg.get("park_jump_bad_cm", 5.0))
+        vals, t = [], time.time()
+        t_end = t + timeout
+        while len(vals) < n and time.time() < t_end:
+            w, t2 = self._fresh(t, max(0.1, t_end - time.time()))
+            if w is None:
+                return None
+            if abs(w - target) > sane or (vals and abs(w - vals[-1]) > jump_bad):
+                return ("bad", w)
+            vals.append(w)
+            t = t2
+        return float(np.mean(vals)) if vals else None
+
+    def _run_catch(self):
+        """2026-12-02 v2: STEP AND LOOK. v1 crept continuously and tried to stop
+        on the in-band reading; it threw the laser 0.3-0.5 cm-1 past every time:
+        the controller refuses VEL < 0.001, so the creep ran at 0.002 u/s (0.42
+        cm-1/s), a stop takes ~1.2 s of server calls (qPOS + MOV each sleep
+        0.5 s) and the wavemeter lags 0.7 s. Now the stage is always STANDING
+        STILL when the wavemeter is read:
+          * far (> park_near_cm): one move to within ~near/2 of the target;
+          * near: steps of park_step_gain x error (>= park_step_min_cm, default
+            0.8 x deadband, so a smooth step cannot jump the band; <=
+            park_step_max_cm), each followed by a wait for the move + the
+            wavemeter lag and a fresh average. In band -> done, the stage is
+            already stopped there. Stick-slip (sticks, then 0.2-0.45 cm-1
+            slips) just means some steps do nothing and a slip may land past the
+            band -> step back from that side;
+          * backlash learned on reversals and added to the first step back;
+          * in band: no moves; act again only after park_settle_wait out;
+          * implausible wavemeter values (> park_sane_cm from target, or a
+            > park_jump_bad_cm jump) or a frozen wavemeter -> hold, no moves."""
+        cfg, st = self.cfg, self.state
+        db = float(cfg["park_deadband"])
+        slope = float(cfg["wn_per_unit"])
+        aslope = abs(slope)
+        pref = 1 if int(cfg["preferred_wn_dir"]) >= 0 else -1
+        mdir = pref * (1 if slope > 0 else -1)      # stage direction of the smooth wn direction
+        near = float(cfg.get("park_near_cm", 0.6))
+        far_max = float(cfg.get("park_far_step_cm", 3.0))
+        gain = float(cfg.get("park_step_gain", 0.5))
+        step_min = float(cfg.get("park_step_min_cm", 0.8 * db))
+        step_max = float(cfg.get("park_step_max_cm", 0.3))
+        settle = float(cfg["park_settle_wait"])
+        n_avg = int(cfg.get("park_look_samples", 2))
+        bl_est = float(cfg.get("park_backlash_init", 0.0))
+        bl_frac = float(cfg.get("park_backlash_frac", 0.85))
+        v = self._set_vel(float(cfg.get("park_move_v", cfg.get("stage_velocity", 0.001))))
+        with st.lock:
+            st.park_target, st.park_deadband = self.target_wn, db
+        try:
+            pos = float(self.laser.qPOS())
+        except Exception as e:
+            print(f"[Park] qPOS failed ({e}) - not parking")
+            return
+        print(f"[Park] step-and-look: target {self.target_wn:.5f} +/-{db}, velocity {v} u/s, "
+              f"steps {gain:g} x error ({step_min:.3f}-{step_max:.2f} cm-1), stage at {pos:.5f}")
+        # stuck steps grow x1.5 (to park_stuck_step_cm): at a sticky spot 0.8 x
+        # deadband steps need dozens of looks to build the strain for a slip
+        stuck_cap = float(cfg.get("park_stuck_step_cm", 0.1))
+        stuck_k, prev_wn = 0, None
+        last_d, rev_pos, rev_wn = 0, None, None
+        n_steps, n_rev, t0 = 0, 0, time.time()
+        out_since, was_in, held, bad_said = None, False, False, False
+        try:
+            while not self.stop_event.is_set():
+                with st.lock:
+                    stale = st.wm_stale
+                    st.sweep_dir = 0
+                    wm_period = max(st.wm_period, 0.1)
+                if stale:
+                    if not held:
+                        held = True
+                        print("[Park] wavemeter frozen -> holding (no moves) until it updates")
+                    self.stop_event.wait(0.3)
+                    continue
+                if held:
+                    held = False
+                    print("[Park] wavemeter back -> park control resumed")
+                target = self.target_wn
+                wn = self._look(n_avg, target)
+                if wn is None:
+                    continue
+                if isinstance(wn, tuple):
+                    if not bad_said:
+                        bad_said = True
+                        print(f"[Park] implausible wavemeter reading {wn[1]:.4f} -> holding (no moves)")
+                    self.stop_event.wait(1.0)
+                    continue
+                if bad_said:
+                    bad_said = False
+                    print(f"[Park] wavemeter plausible again ({wn:.4f}) -> resuming")
+                err = target - wn
+                e = err * pref                              # > 0: below target (smooth side)
+                if abs(err) <= db:
+                    if not was_in:
+                        print(f"[Park] IN BAND: wn={wn:.5f} ({-err:+.4f}) after {n_steps} steps, "
+                              f"{n_rev} reversals, {time.time() - t0:.0f} s - holding")
+                    out_since, was_in = None, True
+                    self.stop_event.wait(0.3)
+                    continue
+                now = time.time()
+                if was_in:
+                    if out_since is None:
+                        out_since = now
+                        print(f"[Park] left the deadband (wn={wn:.5f}); waiting {settle:.0f} s")
+                    if now - out_since < settle:
+                        self.stop_event.wait(0.3)
+                        continue
+                    t0, n_steps, n_rev, stuck_k, prev_wn = now, 0, 0, 0, None
+                out_since, was_in = None, False
+                d = 1 if e > 0 else -1
+                ae = abs(e)
+                # learn the slack of the last reversal once wn follows
+                if rev_pos is not None and (wn - rev_wn) * pref * last_d > max(0.05, 2 * db):
+                    eaten = abs(pos - rev_pos) - abs(wn - rev_wn) / aslope
+                    eaten = float(np.clip(eaten, 0.0, 0.05))
+                    bl_est = eaten if bl_est == 0.0 else 0.5 * (bl_est + eaten)
+                    print(f"[Park] backlash learned: {eaten:.4f} units (estimate {bl_est:.4f})")
+                    rev_pos = None
+                if prev_wn is not None and d == last_d and abs(wn - prev_wn) < max(0.5 * db, 0.005):
+                    stuck_k += 1
+                else:
+                    stuck_k = 0
+                prev_wn = wn
+                if ae > near:
+                    step_cm = min(ae - 0.5 * near, far_max)
+                else:
+                    step_cm = float(np.clip(gain * ae, step_min, step_max))
+                    if stuck_k:
+                        step_cm = max(step_cm, min(stuck_cap, step_min * 1.5 ** stuck_k))
+                dpos = d * mdir * step_cm / aslope
+                reversal = last_d != 0 and d != last_d
+                if reversal:
+                    n_rev += 1
+                    dpos += d * mdir * bl_frac * bl_est
+                    rev_pos, rev_wn = pos, wn
+                last_d = d
+                new = pos + dpos
+                try:
+                    self.laser.MOV(new)
+                except Exception as e2:
+                    print(f"[Park] laser I/O error: {e2}")
+                    self.stop_event.wait(2.0)
+                    continue
+                pos = new
+                n_steps += 1
+                print(f"[Park] step {n_steps}: wn={wn:.5f} ({-err:+.4f}) -> "
+                      f"{'up' if d * pref > 0 else 'down'} {step_cm:.3f} cm-1 ({dpos:+.5f} u)"
+                      f"{' +slack %.4f' % (bl_frac * bl_est) if reversal and bl_est else ''}")
+                # wait for the move to finish + the wavemeter to catch up; the
+                # next _look() then reads a stage that is standing still
+                self.stop_event.wait(abs(dpos) / max(v, 1e-6) + 0.3 + 0.7 + wm_period)
+                if n_steps % 25 == 0:
+                    try:
+                        p = float(self.laser.qPOS())
+                        if abs(p - pos) > 2e-4:
+                            print(f"[Park] stage at {p:.5f}, expected {pos:.5f} - resynced")
+                        pos = p
+                    except Exception:
+                        pass
+        finally:
+            print("[Park] controller stopped")
+
+    def _run_classic(self):
         buf = deque(maxlen=int(self.cfg["park_avg_samples"]))
         deadband = float(self.cfg["park_deadband"])
         settle = float(self.cfg["park_settle_wait"])
@@ -673,6 +932,17 @@ class ParkController(threading.Thread):
         bl_est = float(self.cfg.get("park_backlash_init", 0.0))   # learned slack (units)
         bl_frac = float(self.cfg.get("park_backlash_frac", 0.85))
         creep = float(self.cfg.get("park_creep", 0.002))          # units (~0.4 cm-1 at 210)
+        # 2026-11-18: sticky spots (12624.50 going up: the survey stalls there every
+        # up-leg and needs 0.004 u/s bursts of ~0.008 units) swallowed 37 fixed
+        # 0.0007-unit creeps (run_20261118_150550_park sat 4+ min at 12624.505). A
+        # stuck streak now grows the creep x1.5 per slew up to park_creep_max (the
+        # survey's working burst); any slew that moves wn resets it.
+        # Only once the stuck travel exceeds the normal slack (park_slack_allow, or 1.5x
+        # the learned backlash): escalating during plain backlash take-up made the sim
+        # lurch +/-1.2 cm-1 when the gear engaged.
+        creep_max = float(self.cfg.get("park_creep_max", 0.008))
+        slack_allow = float(self.cfg.get("park_slack_allow", 0.006))   # 5x the slack learned on the real stage (0.0012, 11-17)
+        n_stuck, stuck_travel, last_step = 0, 0.0, 0.0
         step_cap = float(self.cfg.get("park_step_cap", 0.012))    # units (~2.5 cm-1 at 210)
         rev_pos = None              # motor position when the current direction started
         last_move = None            # (err before, stage dir, motor pos after the move)
@@ -805,11 +1075,18 @@ class ParkController(threading.Thread):
                         # creep no bigger than ~2x the proportional step (min park_creep_min)
                         # so the overshoot when the gear engages scales with the error
                         c = min(creep, max(float(self.cfg.get("park_creep_min", 0.0005)), 2.0 * abs(base)))
+                        if stuck:
+                            stuck_travel += abs(last_step)    # the previous slew moved nothing
+                        else:
+                            stuck_travel, n_stuck = 0.0, 0
+                        if stuck and stuck_travel > max(slack_allow, 1.5 * bl_est):
+                            n_stuck += 1
+                            c = min(max(creep_max, c), c * 1.5 ** n_stuck)
                         step = sdir * max(abs(base), c) if stuck else base
                         reversal = last_dir != 0 and sdir != last_dir
                         if reversal:
                             step += sdir * bl_frac * bl_est   # take up the learned slack
-                        last_dir = sdir
+                        last_dir, last_step = sdir, step
                         try:
                             try:
                                 self.laser.VEL(burst_v)
