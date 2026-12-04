@@ -27,6 +27,7 @@ _REPO = os.path.abspath(os.path.join(_HERE, ".."))
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 
+from grating_daq.api import GratingApi
 from grating_daq.engine import (DEFAULTS, EventCollector, ParkController,
                                 RunRecorder, SharedState, SurveySweeper,
                                 WnPoller, load_grating_cfg)
@@ -69,8 +70,13 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.wn_poller = None
         self.collector = None
         self.wn0 = None        # center wn for the relative-frequency axis
+        self.last_run = None   # summary of the last finished run (also served by the API)
 
         self._build_ui()
+
+        # Local control API for agents (grating_daq/api.py, AGENT_GUIDE.md section 8).
+        self.api = GratingApi(self)
+        self.api.start()
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._refresh)
@@ -129,8 +135,9 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.btn_stop.setEnabled(False)
         panel.addWidget(self.btn_start)
         panel.addWidget(self.btn_stop)
-        self.btn_start.clicked.connect(self.start_run)
-        self.btn_stop.clicked.connect(self.stop_run)
+        # lambdas: clicked() would pass checked=False into interactive / reason
+        self.btn_start.clicked.connect(lambda: self.start_run(interactive=True))
+        self.btn_stop.clicked.connect(lambda: self.stop_run(reason="user"))
 
         # Park-mode target retune + NRI marker
         panel.addSpacing(10)
@@ -205,15 +212,24 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.rate_curve = self.p_rate.plot(pen=pg.mkPen(MPL_BLUE, width=1.3))
 
     # ----------------------------------------------------------- run control
-    def start_run(self):
+    def start_run(self, interactive=True):
+        """START. Returns None on success, else an error string (shown in a dialog only if interactive,
+        so an API call never blocks the GUI thread on a modal box)."""
+        if self.threads:
+            return "already running"
+
+        def fail(title, msg):
+            if interactive:
+                QtWidgets.QMessageBox.warning(self, title, msg)
+            return msg
+
         mode = "survey" if self.mode_survey.isChecked() else "park"
         wn_lo, wn_hi = self.in_wn_lo.value(), self.in_wn_hi.value()
         if mode == "park":
             t = self.in_park.value()
             wn_lo, wn_hi = t - 0.25, t + 0.25  # local window around the target
         if wn_hi <= wn_lo:
-            QtWidgets.QMessageBox.warning(self, "Range", "wn high must exceed wn low")
-            return
+            return fail("Range", "wn high must exceed wn low")
 
         self.cfg["park_deadband"] = self.in_deadband.value()
         self.cfg["scan_velocity"] = self.in_scan_vel.value()
@@ -237,8 +253,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                 self.tagger = Tagger(index=0)
                 self.tagger.start_reading()
         except Exception as e:
-            QtWidgets.QMessageBox.critical(self, "Hardware", str(e))
-            return
+            return fail("Hardware", f"hardware init failed: {e}")
 
         self.state = SharedState(wn_lo, wn_hi, self.in_bin.value())
         self.wn0 = 0.5 * (wn_lo + wn_hi)
@@ -274,8 +289,9 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.btn_stop.setEnabled(True)
         self.btn_retune.setEnabled(mode == "park")
         self.btn_nri.setEnabled(True)
+        return None
 
-    def stop_run(self):
+    def stop_run(self, reason="user"):
         # Unbind the persistent workers first so nothing writes mid-teardown.
         if self.collector is not None:
             self.collector.rebind(None, None)
@@ -297,6 +313,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                          "gate": list(self.state.gate),
                          "park_live_s": float(self.state.park_live_s)}
             self.recorder.close(extra)
+            self.last_run = dict(extra, run_dir=self.recorder.dir, mode=getattr(self, "run_mode", None),
+                                 reason=reason, gate_us=[x * 1e6 for x in extra["gate"]])
         self.lbl_status.setText("stopped")
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
@@ -337,7 +355,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                 elapsed = time.time() - self.run_wall_start
             if elapsed >= self.run_seconds:
                 print("[GUI] scan time reached -> stopping run")
-                self.stop_run()
+                self.stop_run(reason="scan_time")
                 self.lbl_status.setText("stopped (scan time reached)")
         with self.state.lock:
             tof_edges = self.state.tof_edges.copy()
@@ -421,6 +439,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             self.lbl_live.setText("park live time: --- (survey)")
 
     def closeEvent(self, event):
+        self.api.close()
         if self.threads:
             self.stop_run()
         for worker in (self.wn_poller, self.collector):
