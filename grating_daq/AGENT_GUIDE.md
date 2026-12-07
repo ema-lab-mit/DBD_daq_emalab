@@ -144,12 +144,12 @@ The lab server enforces these limits. Widening any of them takes Jackson's OK.
 |---|---|---|
 | Survey | `laser.survey` (`POST /start`, mode survey) | Bounds inside the isotope's window, span ≤ 6 cm⁻¹, bin 0.01, `scan_velocity` ≤ 0.002 units/s. Idle only; each run gets a new folder. |
 | Park | `laser.park` (`POST /start`, mode park), `laser.park_target` (`POST /park_target`) | Deadband 0.02 – 0.05 cm⁻¹ (default 0.03). The target moves at most 2.5 cm⁻¹ per call. |
-| ToF gates | `tof.set_gate` (`POST /gate`, plus SUGUI's MagneTOF gate) | 0 ≤ lo < hi ≤ 20 µs of flight; the lab adds the D shift. The background gate must not overlap. Both gates move together. |
+| ToF gates | `tof.set_gate` (`POST /gate`, plus SUGUI's MagneTOF gate) | Given in flight time, 0 ≤ lo < hi ≤ 20 µs; the lab adds the D shift (card time = flight time + (D − 18.0102 ms)), so the DAQ and SUGUI get raw card time, 0 – 1600 µs. The background gate must not overlap. Both gates move together. |
 | Transport voltages | `set_voltages`, `set_operating_point`, `bracketed_probe`, `reference_check`, `acquire_science` | The 18 channels, inside `lab_server.json`. |
-| u2 | `beam.set_u2` | 0 – 2000 V, no step cap. Never an optimizer knob. The 300 events/s cap guards it. |
+| u2 | `beam.set_u2` | 0 – 2000 V (hard maximum in code), no step cap. Never an optimizer knob. The 300 events/s cap guards it. Lowering u2 below 2000 V needs a run that is recording (start the park first), so the cap sees a fresh rate every second; it is refused when the rate is already over the cap. When the run ends with u2 lowered by the harness, the lab puts u2 back to 2000 V (a `watchdog` marker and a `u2_restored` event). |
 | Release D, accumulation N | `timing.set_release` | D 18.0102 – 19.5 ms; N 1 – 500. |
 | Inter-laser delay | `laser.set_delay` (SUGUI `/api/laser_delay/delay_target`) | 70 – 250 ns peak to peak, at most 50 ns per command, at least 3 fresh photodiode shots (about 30 s) between commands. |
-| Notes | `daq.marker` (`POST /marker`) | ≤ 500 characters. |
+| Notes | `daq.marker` (`POST /marker`) | Text ≤ 500 characters, the whole marker ≤ 2000. Allowed while paused, like `laser.stop`, `daq.get_seconds` and `daq.run_summary`; every other resonance command is refused while paused. |
 
 **Sweep speed.** The controller runs any `scan_velocity` below 0.001 units/s at 0.001, so 0.0005 and 0.001 sweep
 alike. The grating moves stick-slip either way (§9). Faster sweeps give more legs per run, which averages drift,
@@ -363,15 +363,17 @@ JSON goes in and JSON comes out. Errors return `{"ok": false, "error": ...}` wit
 
 | Call | Does |
 |---|---|
-| `GET /status` | `running`, `mode`, `fields`, `gate_us`, `wn`, `wm_stale`, `sweep_dir`, `park_in_band`, `park_live_s`, `total_events`, `gated_events`, `gated_current_gate`, `rate_5s`, `elapsed_s`, `run_dir`, `last_run`. |
+| `GET /status` | `running`, `mode`, `fields`, `gate_us` (raw card time), `bg_gate_us`, `release_delay_ms`, `wn`, `wm_stale`, `sweep_dir`, `park_target`, `park_deadband`, `park_in_band`, `park_live_s`, `total_events`, `gated_events`, `gated_current_gate`, `rate_5s`, `elapsed_s`, `run_dir`, `run_id`, `last_run`, `sec_seq`, `last_sec` (the newest complete second: `seq`, `t_start`, `gated`, `bg`, `all`, `mean_wn`, `in_band_frac`, `sweep_dir`, `markers`; it comes out about 3 – 4 s after the second ends), `owns_tagger`. |
 | `POST /config {fields}` | Sets fields while idle. `park_target` and `gate_us` can also be set while running. |
 | `POST /start {fields}` | Optional fields, then START. Returns `run_dir`. |
 | `POST /stop` | STOP. Returns `last_run` (dir, reason, totals, gate, live time). |
 | `POST /park_target {"wn": x}` | Same as Update park target: moves the running park and logs a marker. At most 2.5 cm⁻¹ per call. |
-| `POST /gate {"lo_us": a, "hi_us": b}` | Moves the red gate, at any time. |
+| `POST /gate {"lo_us": a, "hi_us": b, "bg_lo_us": c, "bg_hi_us": d, "release_delay_ms": D}` | Moves the red gate (and the grey background gate; both null clears it), at any time. Raw card time, 0 – 1600 µs. The ToF plot is drawn in card time with D on its axis, so the gate sits on the peak it selects. Logs a `gate` marker. |
 | `GET /spectrum` | Live spectrum of visited bins: `wn`, `dwell_s`, `gated`, `rate_hz`. Not lag-corrected. |
 | `GET /tof?bin_ns=50` | ToF histogram of the current run; use it to check the gate. |
-| `POST /marker {"label": "note", "value": "..."}` | Writes a note into `markers.csv`, e.g. "tune 7 applied". |
+| `POST /marker {"label": "...", "value": "..."}` or `{"request_id", "command", "old", "new", "text"}` | Writes a row into `markers.csv`. The structured form stores its fields as compact JSON and uses `command` as the label. Labels you will see: the mailbox command names (`laser.park_target`, `tof.set_gate`, `beam.set_u2`, `timing.set_release`, `laser.set_delay`, `qmf.set_mass`, `isotope.switch`, …), `mixed_regime`, `watchdog`, `dgx_silent`, `dgx_recovered`, plus the GUI's `gate`, `park_target`, `wavemeter_frozen` / `wavemeter_recovered` and `nri_delay` (lifetime runs only). |
+| `GET /seconds?run_id=&from_seq=&to_seq=` | Rows of `seconds.csv`: `seq`, `start_unix_s`, `gated_counts`, `bg_counts`, `all_counts`, `mean_wn`, `in_band_frac`, `sweep_dir`, `markers_count`. Through the mailbox at most 3600 rows per call. |
+| `GET /run_summary?run_id=` | Totals, gates, D and lag of one run folder. |
 
 **Fields.** `mode` is `"survey"` or `"park"`. The others are `wn_lo`, `wn_hi`, `bin`, `scan_minutes`,
 `scan_velocity`, `park_target`, `deadband` and `gate_us` (`[lo, hi]`).

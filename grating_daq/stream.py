@@ -383,6 +383,8 @@ class RunStreamAggregator:
         self._next_sec_id = int(math.floor(t0))
         self._buckets: dict[int, _SecondBucket] = {}
         self._last_sec: Optional[dict[str, Any]] = None
+        self.late_items = 0
+        self._unwritten_rows: list[np.ndarray] = []   # seconds.csv rows a failed write still owes
 
         # 10 s ToF histogram window
         self._tof_window_start = t0
@@ -451,6 +453,11 @@ class RunStreamAggregator:
         b = self._buckets.get(sec_id)
         if b is None:
             b = _SecondBucket(sec_id)
+            if sec_id < self._next_sec_id:
+                # that second was already emitted: count the late data, but never keep the bucket
+                # (it would never be finalized and would leak)
+                self.late_items += 1
+                return b
             self._buckets[sec_id] = b
         return b
 
@@ -662,9 +669,17 @@ class RunStreamAggregator:
                 self._last_spec_down = emitted_down.copy()
                 self._last_spec_emit_t = t_now
 
-        # Perform file I/O and callbacks outside lock
+        # Perform file I/O and callbacks outside lock. A failed seconds.csv write (file open in
+        # Excel...) keeps the rows for the next try and never skips the callbacks.
+        if emitted_secs or self._unwritten_rows:
+            rows = self._unwritten_rows + [a for a, _ in emitted_secs]
+            try:
+                self._append_seconds_csv(rows)
+                self._unwritten_rows = []
+            except Exception as e:
+                self._unwritten_rows = rows[-3600:]
+                print(f"[Stream] seconds.csv write failed ({e}); {len(self._unwritten_rows)} rows kept for retry")
         if emitted_secs:
-            self._append_seconds_csv([a for a, _ in emitted_secs])
             if self._on_sec is not None:
                 for arr, rec in emitted_secs:
                     self._on_sec(arr, rec)
@@ -684,9 +699,11 @@ class RunStreamAggregator:
 
     def close(self, now: Optional[float] = None) -> dict[str, Any]:
         """Flush remaining seconds/histograms and save lag-corrected spectrum CSVs."""
-        res = self.poll(now=now, force=True)
-        if self.lag_spectrum is not None and self.run_dir is not None:
-            self.lag_spectrum.save_csvs(self.run_dir)
+        try:
+            res = self.poll(now=now, force=True)
+        finally:
+            if self.lag_spectrum is not None and self.run_dir is not None:
+                self.lag_spectrum.save_csvs(self.run_dir)
         return res
 
 

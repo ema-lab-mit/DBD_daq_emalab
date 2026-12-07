@@ -428,6 +428,29 @@ class GratingEpicsPublisher:
             self._wake.wait(timeout=min(0.05, max(0.01, self.heartbeat_period_s / 4.0)))
             self._wake.clear()
 
+        # Closing: send what is still queued (e.g. running=0) before the thread ends
+        with self._lock:
+            batch = list(self._queue)
+            self._queue.clear()
+        for suffix, val in batch:
+            try:
+                if suffix == "_sec_pair":
+                    arr, seq = val
+                    if self._put_one(epics, "sec", arr):
+                        self._put_one(epics, "sec_seq", seq)
+                elif suffix == "_spec_pair":
+                    self._put_one(epics, "spectrum_up", val[0])
+                    self._put_one(epics, "spectrum_down", val[1])
+                else:
+                    self._put_one(epics, suffix, val)
+            except Exception:
+                pass
+        try:
+            epics.ca.flush_io()
+            epics.ca.pend_io(0.5)
+        except Exception:
+            pass
+
         # Best-effort cleanup
         for pv in self._pvs.values():
             try:

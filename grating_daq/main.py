@@ -33,7 +33,7 @@ from grating_daq.engine import (DEFAULTS, EventCollector, ParkController,
                                 WnPoller, load_grating_cfg)
 from grating_daq.epics_pub import GratingEpicsPublisher
 from grating_daq.stream import (AppSequenceCounters, DEFAULT_RELEASE_DELAY_MS,
-                                RunStreamAggregator)
+                                SPECTRUM_BIN_WIDTH, RunStreamAggregator)
 from src.devices.laser import GratingDevice
 from src.devices.tagger import Tagger
 
@@ -193,7 +193,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
 
         self.p_tof = grid.addPlot()
         _style(self.p_tof, "ToF spectrum (all events) + gate")
-        self.p_tof.setLabel("bottom", "ToF", units="s")
+        self.p_tof.setLabel("bottom", "ToF, card time", units="s")
+        self._tof_label_d = None
         self.p_tof.setLabel("left", "counts")
         self.tof_curve = self.p_tof.plot(
             stepMode="center", pen=pg.mkPen(MPL_BLUE, width=1.2),
@@ -202,7 +203,15 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             values=(2e-6, 8e-6), brush=(214, 39, 40, 25),
             pen=pg.mkPen(MPL_RED, width=1.5))
         self.p_tof.addItem(self.gate_region)
+        # Background gate: shown, not draggable (set it through the API)
+        self.bg_region = pg.LinearRegionItem(
+            values=(0.0, 1e-6), movable=False, brush=(127, 127, 127, 35),
+            pen=pg.mkPen((127, 127, 127), width=1, style=QtCore.Qt.DashLine))
+        self.bg_region.setVisible(False)
+        self.p_tof.addItem(self.bg_region)
+        # Live re-gating while dragging; marker + EPICS status only when the drag ends
         self.gate_region.sigRegionChanged.connect(self._gate_moved)
+        self.gate_region.sigRegionChangeFinished.connect(self._gate_move_finished)
 
         self.p_spec = grid.addPlot()
         _style(self.p_spec, "Wn spectrum: gated counts / dwell time")
@@ -254,6 +263,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         # actually spent inside the deadband). 0 = run until stopped.
         self.run_seconds = minutes * 60.0 if minutes > 0 else None
         self.run_wall_start = time.time()
+        self.run_params = {"wn_lo": wn_lo, "wn_hi": wn_hi, "scan_minutes": minutes,
+                           "deadband": self.in_deadband.value()}
         lag_s = float(self.cfg.get("lag_s", 0.75))
         params = dict(self.cfg)
         params.update({"mode": mode, "wn_lo": wn_lo, "wn_hi": wn_hi,
@@ -293,7 +304,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             bg_gate_s=self.state.bg_gate,
             release_delay_ms=self.release_delay_ms,
             lag_s=lag_s,
-            bin_width=self.in_bin.value(),
+            bin_width=SPECTRUM_BIN_WIDTH,
             counters=self.stream_counters,
             start_time=self.run_wall_start,
             on_sec=lambda arr, rec: (setattr(self, "last_sec", rec), self.epics_pub.publish_sec(arr)),
@@ -427,13 +438,28 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                 clear_bg=(self.bg_gate_us is None),
                 release_delay_ms=self.release_delay_ms,
             )
+        self._show_bg_gate()
         if log_marker and self.recorder is not None and self.threads:
-            self.recorder.add_marker(
+            self._add_marker_safe(
                 "gate",
                 f"gate=[{g0:.3f},{g1:.3f}] bg={list(self.bg_gate_us) if self.bg_gate_us else None} "
                 f"D={self.release_delay_ms:.4f}",
             )
         self._publish_epics_status()
+
+    def _show_bg_gate(self):
+        if self.bg_gate_us is None:
+            self.bg_region.setVisible(False)
+            return
+        self.bg_region.setRegion((self.bg_gate_us[0] * 1e-6, self.bg_gate_us[1] * 1e-6))
+        self.bg_region.setVisible(True)
+
+    def _add_marker_safe(self, label, value):
+        """markers.csv may be open in Excel (PermissionError): never let that abort the GUI."""
+        try:
+            self.recorder.add_marker(label, value)
+        except Exception as e:
+            print(f"[Marker] could not write {label!r}: {e}")
 
     def _gate_moved(self):
         if self._suppress_gate_signal:
@@ -445,8 +471,15 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                 self.state.gate = (g_lo, g_hi)
             if self.stream is not None:
                 self.stream.set_gates(gate_s=(g_lo, g_hi))
+
+    def _gate_move_finished(self):
+        if self._suppress_gate_signal:
+            return
+        if self.state is not None:
+            g = self.gate_region.getRegion()
+            g_lo, g_hi = min(g), max(g)
             if self.recorder is not None and self.threads:
-                self.recorder.add_marker("gate", f"gate=[{g_lo*1e6:.3f},{g_hi*1e6:.3f}]")
+                self._add_marker_safe("gate", f"gate=[{g_lo*1e6:.3f},{g_hi*1e6:.3f}] D={self.release_delay_ms:.4f}")
             self._publish_epics_status()
 
     def _publish_epics_status(self, force=False):
@@ -471,6 +504,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             "bg_lo_us": self.bg_gate_us[0] if self.bg_gate_us is not None else 0.0,
             "bg_hi_us": self.bg_gate_us[1] if self.bg_gate_us is not None else 0.0,
         }
+        if running and getattr(self, "run_params", None):
+            snap.update(self.run_params)        # the values in force, not the (idle-only) spin boxes
         if self.state is not None:
             with self.state.lock:
                 rate = self.state.rate_trace[-1][1] if self.state.rate_trace else 0.0
@@ -486,6 +521,9 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
                     "gate_lo_us": self.state.gate[0] * 1e6,
                     "gate_hi_us": self.state.gate[1] * 1e6,
                 })
+                if running and self.state.park_target is not None:
+                    snap["park_target"] = float(self.state.park_target)
+                    snap["deadband"] = float(self.state.park_deadband)
         self.epics_pub.publish_status(snap, force=force)
 
     # -------------------------------------------------------------- display
@@ -525,6 +563,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             total = self.state.total_events
             gtot = self.state.gated_events
             gate = self.state.gate
+            tof_shift = self.state.tof_shift_s()
+            rel_d = float(self.state.release_delay_ms)
             sweep_dir = self.state.sweep_dir
             t0 = self.state.start_time
             park_target = self.state.park_target
@@ -539,8 +579,13 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         factor = int(max(1, min(len(tof_hist), round(((gate[1] - gate[0]) / 100.0) / base_bw))))
         nb = len(tof_hist) // factor
         disp_hist = tof_hist[:nb * factor].reshape(nb, factor).sum(axis=1)
-        disp_edges = tof_edges[::factor][:nb + 1]
+        # The histogram is kept in flight time; the gates are raw card time. Draw the ToF in card
+        # time (flight time + (D - 18.0102 ms)) so the gate region sits on the peak it selects.
+        disp_edges = tof_edges[::factor][:nb + 1] + tof_shift
         self.tof_curve.setData(disp_edges, disp_hist)
+        if self._tof_label_d != rel_d:
+            self._tof_label_d = rel_d
+            self.p_tof.setLabel("bottom", f"ToF, card time (D = {rel_d:.4f} ms)", units="s")
 
         with np.errstate(divide="ignore", invalid="ignore"):
             rate = np.where(dwell > 0, gated / np.maximum(dwell, 1e-9), 0.0)
@@ -597,6 +642,10 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         if self.threads:
             self.stop_run()
         if self.epics_pub is not None:
+            try:
+                self._publish_epics_status(force=True)   # running=0 goes out before the publisher drains
+            except Exception:
+                pass
             self.epics_pub.close()
         for worker in (self.wn_poller, self.collector):
             if worker is not None:

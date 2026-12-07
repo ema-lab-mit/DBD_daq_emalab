@@ -809,6 +809,30 @@ def test_live_epics_publish_and_pv_server_restart_recovery(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 7. Real 2026-11-20 Reference Run Replay Verification (no synthetic stand-in)
 # ---------------------------------------------------------------------------
+def _fit_line(centers, counts, dwell, mu0):
+    """Gaussian + flat background fitted to counts/dwell (Poisson weights). Returns (mu, sigma_mu)."""
+    from scipy.optimize import curve_fit
+
+    centers, counts, dwell = (np.asarray(a, dtype=float) for a in (centers, counts, dwell))
+    ok = (dwell > 0) & (np.abs(centers - mu0) < 0.6)
+    if ok.sum() < 8:
+        return None, None
+    x, n, t = centers[ok], counts[ok], dwell[ok]
+    rate, err = n / t, np.sqrt(np.maximum(n, 1.0)) / t
+
+    def model(xx, a, mu, sig, b):
+        return a * np.exp(-0.5 * ((xx - mu) / sig) ** 2) + b
+
+    p0 = [max(rate.max() - np.median(rate), 1e-3), x[int(np.argmax(rate))], 0.07, float(np.median(rate))]
+    try:
+        popt, pcov = curve_fit(model, x, rate, p0=p0, sigma=err, absolute_sigma=True, maxfev=20000)
+    except Exception:
+        return None, None
+    if not np.all(np.isfinite(pcov)):
+        return None, None
+    return float(popt[1]), float(np.sqrt(pcov[1, 1]))
+
+
 def test_nov20_real_run_replay_if_available():
     replay_root = os.environ.get("GRATING_REPLAY_DIR")
     if not replay_root or not os.path.isdir(replay_root):
@@ -837,6 +861,21 @@ def test_nov20_real_run_replay_if_available():
         # Peak rate bin near expected line center
         peak_wn = float(res["centers"][int(np.argmax(res["rate_both"]))])
         assert abs(peak_wn - expected_mu) < 0.15
+        # Up and down sweeps, fitted apart, agree at the best wavemeter lag (per-run refit 0.5 - 1.3 s)
+        best = None
+        for lag in (0.5, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15, 1.3):
+            r = replay_events_csv(run_path, gate_us=gate_us, lag_s=lag, bin_width=0.01)
+            mu_up, e_up = _fit_line(r["centers"], r["counts_up"], r["dwell_up"], expected_mu)
+            mu_dn, e_dn = _fit_line(r["centers"], r["counts_down"], r["dwell_down"], expected_mu)
+            if mu_up is None or mu_dn is None:
+                continue
+            d, e = abs(mu_up - mu_dn), float(np.hypot(e_up, e_dn))
+            if best is None or d < best[1]:
+                best = (lag, d, e, 0.5 * (mu_up + mu_dn))
+        assert best is not None, f"{run_name}: no up/down fit converged"
+        lag, d, e, mu = best
+        assert d < max(0.02, 2.0 * e), f"{run_name}: up-down {d:.3f} cm-1 (+-{e:.3f}) at best lag {lag} s"
+        assert abs(mu - expected_mu) < 0.03, f"{run_name}: mu {mu:.3f} vs {expected_mu:.3f}"
         checked += 1
 
     if checked == 0:
@@ -986,6 +1025,62 @@ def test_grating_api_headless_bridge_routes(tmp_path: Path):
         assert rsum["ok"] is True and rsum["run_id"] == run_id
     finally:
         win.recorder.close()
+
+
+def test_review_fixes_seconds_csv_retry_late_buckets_close_and_markers(tmp_path: Path):
+    """2026-12-07 review: a failed seconds.csv write keeps the rows and the callbacks; late data never
+    leaks a bucket; close() always saves the lag spectra; marker payloads are bounded; the simulator
+    never publishes into the live PV server."""
+    from grating_daq.api import ApiError, format_marker_payload
+
+    t0 = 1700000000.0
+    got = []
+    agg = RunStreamAggregator(
+        mode="survey", run_dir=str(tmp_path / "run_x_survey"), wn_lo=12624.7, wn_hi=12625.6,
+        gate_s=(3.5e-6, 4.3e-6), counters=AppSequenceCounters(), start_time=t0, sec_emit_lag_s=2.0,
+        on_sec=lambda arr, rec: got.append(rec["seq"]),
+    )
+    for k in range(30):
+        agg.add_sample(t0 + k * 0.1, 12625.0 + 0.001 * k, sweep_dir=1, park_in_band=None, dt=0.1)
+    agg.add_event(t0 + 0.5, 3.9e-6)
+
+    real_append = agg._append_seconds_csv
+
+    def locked(rows):
+        raise PermissionError("seconds.csv is open in Excel")
+    agg._append_seconds_csv = locked
+    agg.poll(now=t0 + 6.0)
+    assert got, "on_sec must still run when the CSV write fails"
+    owed = len(agg._unwritten_rows)
+    assert owed == len(got)
+    agg._append_seconds_csv = real_append
+    agg.poll(now=t0 + 7.0)
+    assert agg._unwritten_rows == []
+    assert [r["seq"] for r in read_seconds(agg.run_dir)] == got
+
+    # late event for an already emitted second: counted, not kept
+    n_buckets = len(agg._buckets)
+    agg.add_event(t0 + 0.7, 3.9e-6)
+    assert agg.late_items >= 1 and len(agg._buckets) == n_buckets
+
+    # close() saves the lag spectra even when the final flush fails
+    agg._append_seconds_csv = locked
+    agg.close(now=t0 + 9.0)
+    assert any(name.startswith("spectrum") or "lag" in name for name in os.listdir(agg.run_dir))
+
+    # markers: long structured payloads refused
+    with pytest.raises(ApiError):
+        format_marker_payload({"command": "x", "old": "a" * 3000, "new": 1})
+    assert format_marker_payload({"command": "laser.park_target", "old": 1.0, "new": 2.0})[0] == "laser.park_target"
+
+    # simulator: never the real API port, never the live PV server
+    with pytest.raises(ValueError):
+        SimGratingDAQ(port=0, epics_enabled=True, ca_addr="127.0.0.1:5066")
+    with pytest.raises(ValueError):
+        SimGratingDAQ(port=0, epics_enabled=True, ca_addr=None)
+    from grating_daq import sim_daq
+    with pytest.raises(SystemExit):
+        sim_daq.main(["--port", "8720"])
 
 
 def test_sim_daq_cli_smoke(tmp_path: Path):

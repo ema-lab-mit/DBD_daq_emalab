@@ -193,7 +193,12 @@ class SimGratingDAQ:
         self._rate_window: deque[float] = deque(maxlen=20000)
         self._last_all_rate_hz = 0.0
 
-        # EPICS publisher
+        # EPICS publisher: the simulator never writes into the lab's live PV server (port 5066)
+        if epics_enabled:
+            if not ca_addr:
+                raise ValueError("the simulator publishes only to an explicit ca_addr (e.g. 127.0.0.1:5069)")
+            if str(ca_addr).strip().rsplit(':', 1)[-1] == '5066' or ':' not in str(ca_addr):
+                raise ValueError(f"refusing to publish simulated GRATING:* PVs to {ca_addr}: give host:port, not 5066")
         hb_period = max(0.1, 1.0 / min(self.time_scale, 10.0))
         st_period = max(0.1, 1.0 / min(self.time_scale, 10.0))
         self.epics_pub = GratingEpicsPublisher(
@@ -1026,7 +1031,8 @@ class SimGratingDAQ:
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Headless simulated Grating Ti:sa DAQ")
-    ap.add_argument("--port", type=int, default=8720, help="HTTP API port (0 = ephemeral)")
+    ap.add_argument("--port", type=int, default=8721,
+                    help="HTTP API port (0 = ephemeral; never 8720, the real DAQ's port)")
     ap.add_argument("--token", default=None, help="Optional X-Grating-Token auth token")
     ap.add_argument("--data-dir", default=None, help="Directory for run folders (default: temp dir)")
     ap.add_argument("--epics-publish", action="store_true", help="Enable GRATING:* EPICS publisher")
@@ -1038,6 +1044,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--u2", type=float, default=2000.0, help="Initial deflector u2 voltage (V)")
     ap.add_argument("--seed", type=int, default=42, help="RNG seed")
     args = ap.parse_args(argv)
+    if args.port == 8720:
+        ap.error("port 8720 belongs to the real grating DAQ; pick another (default 8721)")
 
     daq = SimGratingDAQ(
         port=args.port,

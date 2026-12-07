@@ -195,6 +195,8 @@ def format_marker_payload(body: dict[str, Any]) -> tuple[str, str]:
             if "value" in body and body["value"] is not None and "text" not in payload:
                 payload["value"] = body["value"]
             val_str = json.dumps(payload, separators=(",", ":"), default=str)
+            if len(val_str) > 4 * MAX_MARKER_LEN:
+                raise ApiError(f"marker payload exceeds {4 * MAX_MARKER_LEN} chars", 400)
         else:
             val_str = str(body["text"])[:MAX_MARKER_LEN]
     else:
@@ -580,6 +582,19 @@ class GratingApi:
         rows = read_seconds(run_dir, from_seq=from_seq, to_seq=to_seq)
         return {"ok": True, "run_id": os.path.basename(run_dir), "seconds": rows}
 
+    def _resolve_query_run(self, query):
+        run_id = (query.get("run_id") or [None])[0] or self._default_run_id()
+        return resolve_run_dir(self._data_dir(), run_id)
+
+    @staticmethod
+    def _seconds_from(run_dir, query):
+        from_seq = parse_opt_seq(query, "from_seq")
+        to_seq = parse_opt_seq(query, "to_seq")
+        if from_seq is not None and to_seq is not None and from_seq > to_seq:
+            raise ApiError("from_seq must be <= to_seq", 400)
+        rows = read_seconds(run_dir, from_seq=from_seq, to_seq=to_seq)
+        return {"ok": True, "run_id": os.path.basename(run_dir), "seconds": rows}
+
     def _run_summary(self, query):
         run_id = (query.get("run_id") or [None])[0] or self._default_run_id()
         run_dir = resolve_run_dir(self._data_dir(), run_id)
@@ -653,9 +668,11 @@ class GratingApi:
         if method == "GET" and path == "/tof":
             return b(lambda: self._tof(float(query.get("bin_ns", ["50"])[0])))
         if method == "GET" and path == "/seconds":
-            return b(lambda: self._seconds(query))
+            run_dir = b(lambda: self._resolve_query_run(query))
+            return self._seconds_from(run_dir, query)
         if method == "GET" and path == "/run_summary":
-            return b(lambda: self._run_summary(query))
+            run_dir = b(lambda: self._resolve_query_run(query))
+            return build_run_summary(run_dir)
         if method == "POST" and path == "/config":
             return b(lambda: (self._apply(body), {"ok": True, "fields": self._fields()})[1])
         if method == "POST" and path == "/start":
