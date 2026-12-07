@@ -71,5 +71,11 @@
             "crawl_leg": 0.05
         }
     },
+    "grating_epics": {
+        "enabled": false,
+        "prefix": "GRATING:",
+        "ca_addr": "127.0.0.1:5066",
+        "lag_s": 0.75
+    },
     "simulation_mode": false
 }

@@ -31,6 +31,9 @@ from grating_daq.api import GratingApi
 from grating_daq.engine import (DEFAULTS, EventCollector, ParkController,
                                 RunRecorder, SharedState, SurveySweeper,
                                 WnPoller, load_grating_cfg)
+from grating_daq.epics_pub import GratingEpicsPublisher
+from grating_daq.stream import (AppSequenceCounters, DEFAULT_RELEASE_DELAY_MS,
+                                RunStreamAggregator)
 from src.devices.laser import GratingDevice
 from src.devices.tagger import Tagger
 
@@ -59,6 +62,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.resize(1400, 850)
 
         self.cfg = load_grating_cfg()
+        self.data_dir = os.path.join(_HERE, "data")
         self.laser = None
         self.tagger = None
         self.state = None
@@ -71,8 +75,19 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.collector = None
         self.wn0 = None        # center wn for the relative-frequency axis
         self.last_run = None   # summary of the last finished run (also served by the API)
+        self.bg_gate_us = None
+        self.release_delay_ms = float(self.cfg.get("release_delay_ms", DEFAULT_RELEASE_DELAY_MS))
+        self.stream_counters = AppSequenceCounters()
+        self.stream = None
+        self.last_sec = None
+        self._last_stop_reason = ""
+        self._suppress_gate_signal = False
 
         self._build_ui()
+
+        # Optional non-blocking EPICS publisher (off by default via settings.json)
+        self.epics_pub = GratingEpicsPublisher.from_cfg(self.cfg)
+        self.epics_pub.start()
 
         # Local control API for agents (grating_daq/api.py, AGENT_GUIDE.md section 8).
         self.api = GratingApi(self)
@@ -113,10 +128,10 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.in_wn_hi = dspin(10000, 20000, 12625.6)
         self.in_bin = dspin(0.001, 1.0, 0.01, dec=4, step=0.005)
         self.in_minutes = dspin(0, 24 * 60, 0, dec=1, step=5)
-        self.in_scan_vel = dspin(0.0001, 0.01, self.cfg["scan_velocity"],
+        self.in_scan_vel = dspin(0.0001, 0.002, min(float(self.cfg["scan_velocity"]), 0.002),
                                  dec=5, step=0.0001)
         self.in_park = dspin(10000, 20000, 12625.20)
-        self.in_deadband = dspin(0.001, 1.0, self.cfg["park_deadband"],
+        self.in_deadband = dspin(0.01, 0.1, float(np.clip(self.cfg["park_deadband"], 0.01, 0.1)),
                                  dec=4, step=0.005)
         form.addRow("Survey wn low", self.in_wn_lo)
         form.addRow("Survey wn high", self.in_wn_hi)
@@ -227,7 +242,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         wn_lo, wn_hi = self.in_wn_lo.value(), self.in_wn_hi.value()
         if mode == "park":
             t = self.in_park.value()
-            wn_lo, wn_hi = t - 0.25, t + 0.25  # local window around the target
+            wn_lo, wn_hi = t - 2.5, t + 2.5  # expanded +/-2.5 cm^-1 window keeps off-resonance moves in-record
         if wn_hi <= wn_lo:
             return fail("Range", "wn high must exceed wn low")
 
@@ -236,14 +251,18 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         minutes = self.in_minutes.value()
         self.run_mode = mode
         # Timed runs: survey counts wall time; park counts LIVE time (seconds
-        # actually spent inside the deadband).
+        # actually spent inside the deadband). 0 = run until stopped.
         self.run_seconds = minutes * 60.0 if minutes > 0 else None
         self.run_wall_start = time.time()
+        lag_s = float(self.cfg.get("lag_s", 0.75))
         params = dict(self.cfg)
         params.update({"mode": mode, "wn_lo": wn_lo, "wn_hi": wn_hi,
                        "bin_width": self.in_bin.value(),
                        "scan_minutes": minutes,
-                       "park_target": self.in_park.value()})
+                       "park_target": self.in_park.value(),
+                       "release_delay_ms": self.release_delay_ms,
+                       "bg_gate_us": list(self.bg_gate_us) if self.bg_gate_us is not None else None,
+                       "lag_s": lag_s})
 
         try:
             if self.laser is None:
@@ -259,7 +278,30 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.wn0 = 0.5 * (wn_lo + wn_hi)
         g = self.gate_region.getRegion()
         self.state.gate = (min(g), max(g))
-        self.recorder = RunRecorder(mode, params)
+        self.state.bg_gate = (
+            (self.bg_gate_us[0] * 1e-6, self.bg_gate_us[1] * 1e-6)
+            if self.bg_gate_us is not None else None
+        )
+        self.state.release_delay_ms = self.release_delay_ms
+        self.recorder = RunRecorder(mode, params, data_dir=self.data_dir)
+        self.stream = RunStreamAggregator(
+            mode=mode,
+            run_dir=self.recorder.dir,
+            wn_lo=wn_lo,
+            wn_hi=wn_hi,
+            gate_s=self.state.gate,
+            bg_gate_s=self.state.bg_gate,
+            release_delay_ms=self.release_delay_ms,
+            lag_s=lag_s,
+            bin_width=self.in_bin.value(),
+            counters=self.stream_counters,
+            start_time=self.run_wall_start,
+            on_sec=lambda arr, rec: (setattr(self, "last_sec", rec), self.epics_pub.publish_sec(arr)),
+            on_tof_hist=self.epics_pub.publish_tof_hist,
+            on_spectrum=self.epics_pub.publish_spectrum,
+        )
+        self.state.stream = self.stream
+        self.recorder.stream = self.stream
 
         # Persistent workers: start once, rebind to this run.
         if self.wn_poller is None:
@@ -289,6 +331,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.btn_stop.setEnabled(True)
         self.btn_retune.setEnabled(mode == "park")
         self.btn_nri.setEnabled(True)
+        self._publish_epics_status(force=True)
         return None
 
     def stop_run(self, reason="user"):
@@ -302,25 +345,44 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         for t in self.threads:
             t.join(timeout=5)
         self.threads = []
+        self._last_stop_reason = str(reason)
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except Exception as e:
+                print(f"[Stream] close failed: {e}")
         if self.state is not None and self.recorder is not None:
             with self.state.lock:
                 self.recorder.save_spectrum(
                     self.state.wn_centers, self.state.dwell,
                     self.state.counts, self.state.gated_spectrum())
+                gate_us = [round(x * 1e6, 4) for x in self.state.gate]
+                bg_us = (
+                    [round(x * 1e6, 4) for x in self.state.bg_gate]
+                    if self.state.bg_gate is not None else None
+                )
                 extra = {"stopped": time.strftime("%Y%m%d_%H%M%S"),
+                         "stop_reason": reason,
                          "total_events": int(self.state.total_events),
                          "gated_events": int(self.state.gated_events),
                          "gate": list(self.state.gate),
+                         "gate_us": gate_us,
+                         "bg_gate_us": bg_us,
+                         "release_delay_ms": float(self.state.release_delay_ms),
+                         "lag_s": float(self.cfg.get("lag_s", 0.75)),
                          "park_live_s": float(self.state.park_live_s)}
             self.recorder.close(extra)
-            self.last_run = dict(extra, run_dir=self.recorder.dir, mode=getattr(self, "run_mode", None),
-                                 reason=reason, gate_us=[x * 1e6 for x in extra["gate"]])
+            self.last_run = dict(extra, run_dir=self.recorder.dir,
+                                 run_id=os.path.basename(self.recorder.dir),
+                                 mode=getattr(self, "run_mode", None),
+                                 reason=reason)
         self.lbl_status.setText("stopped")
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self.btn_retune.setEnabled(False)
         self.btn_nri.setEnabled(False)
         self.park = None
+        self._publish_epics_status(force=True)
 
     def _update_park_target(self):
         if self.park is not None:
@@ -334,14 +396,106 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
             self.lbl_status.setText(
                 f"RUNNING -- NRI marker '{self.in_nri.text().strip()}' logged")
 
+    def set_gates(self, gate_us, bg_gate_us=None, release_delay_ms=None, log_marker=True):
+        """Update species gate, optional background gate, and optional release_delay_ms."""
+        g0, g1 = float(gate_us[0]), float(gate_us[1])
+        self.bg_gate_us = (
+            (float(bg_gate_us[0]), float(bg_gate_us[1])) if bg_gate_us is not None else None
+        )
+        if release_delay_ms is not None:
+            self.release_delay_ms = float(release_delay_ms)
+        self._suppress_gate_signal = True
+        try:
+            self.gate_region.setRegion((g0 * 1e-6, g1 * 1e-6))
+        finally:
+            self._suppress_gate_signal = False
+        if self.state is not None:
+            with self.state.lock:
+                self.state.gate = (g0 * 1e-6, g1 * 1e-6)
+                self.state.bg_gate = (
+                    (self.bg_gate_us[0] * 1e-6, self.bg_gate_us[1] * 1e-6)
+                    if self.bg_gate_us is not None else None
+                )
+                self.state.release_delay_ms = self.release_delay_ms
+        if self.stream is not None:
+            self.stream.set_gates(
+                gate_s=(g0 * 1e-6, g1 * 1e-6),
+                bg_gate_s=(
+                    (self.bg_gate_us[0] * 1e-6, self.bg_gate_us[1] * 1e-6)
+                    if self.bg_gate_us is not None else None
+                ),
+                clear_bg=(self.bg_gate_us is None),
+                release_delay_ms=self.release_delay_ms,
+            )
+        if log_marker and self.recorder is not None and self.threads:
+            self.recorder.add_marker(
+                "gate",
+                f"gate=[{g0:.3f},{g1:.3f}] bg={list(self.bg_gate_us) if self.bg_gate_us else None} "
+                f"D={self.release_delay_ms:.4f}",
+            )
+        self._publish_epics_status()
+
     def _gate_moved(self):
+        if self._suppress_gate_signal:
+            return
         if self.state is not None:
             g = self.gate_region.getRegion()
+            g_lo, g_hi = min(g), max(g)
             with self.state.lock:
-                self.state.gate = (min(g), max(g))
+                self.state.gate = (g_lo, g_hi)
+            if self.stream is not None:
+                self.stream.set_gates(gate_s=(g_lo, g_hi))
+            if self.recorder is not None and self.threads:
+                self.recorder.add_marker("gate", f"gate=[{g_lo*1e6:.3f},{g_hi*1e6:.3f}]")
+            self._publish_epics_status()
+
+    def _publish_epics_status(self, force=False):
+        if self.epics_pub is None or not self.epics_pub.enabled:
+            return
+        running = bool(self.threads)
+        mode = getattr(self, "run_mode", "idle") if running else "idle"
+        run_id = os.path.basename(self.recorder.dir) if (running and self.recorder is not None) else ""
+        g = sorted(self.gate_region.getRegion())
+        snap = {
+            "running": 1 if running else 0,
+            "mode": mode,
+            "run_id": run_id,
+            "last_stop_reason": self._last_stop_reason,
+            "wn_lo": self.in_wn_lo.value(),
+            "wn_hi": self.in_wn_hi.value(),
+            "scan_minutes": self.in_minutes.value(),
+            "park_target": self.in_park.value(),
+            "deadband": self.in_deadband.value(),
+            "gate_lo_us": g[0] * 1e6,
+            "gate_hi_us": g[1] * 1e6,
+            "bg_lo_us": self.bg_gate_us[0] if self.bg_gate_us is not None else 0.0,
+            "bg_hi_us": self.bg_gate_us[1] if self.bg_gate_us is not None else 0.0,
+        }
+        if self.state is not None:
+            with self.state.lock:
+                rate = self.state.rate_trace[-1][1] if self.state.rate_trace else 0.0
+                snap.update({
+                    "wn": float(self.state.wn),
+                    "wm_stale": 1 if self.state.wm_stale else 0,
+                    "sweep_dir": int(self.state.sweep_dir),
+                    "park_in_band": 1 if self.state.park_active else 0,
+                    "park_live_s": float(self.state.park_live_s),
+                    "gated_events": int(self.state.gated_events),
+                    "total_events": int(self.state.total_events),
+                    "rate_5s": float(rate),
+                    "gate_lo_us": self.state.gate[0] * 1e6,
+                    "gate_hi_us": self.state.gate[1] * 1e6,
+                })
+        self.epics_pub.publish_status(snap, force=force)
 
     # -------------------------------------------------------------- display
     def _refresh(self):
+        if self.stream is not None and self.threads:
+            try:
+                self.stream.poll()
+            except Exception as e:
+                print(f"[Stream] poll error: {e}")
+        self._publish_epics_status()
         if self.state is None:
             return
         # Timed run: survey stops on wall time; park stops on LIVE (in-deadband)
@@ -382,7 +536,7 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         # ToF display: rebin the fine base histogram so ~100 bins span the
         # current gate (finer gate -> finer ToF display).
         base_bw = tof_edges[1] - tof_edges[0]
-        factor = int(max(1, round(((gate[1] - gate[0]) / 100.0) / base_bw)))
+        factor = int(max(1, min(len(tof_hist), round(((gate[1] - gate[0]) / 100.0) / base_bw))))
         nb = len(tof_hist) // factor
         disp_hist = tof_hist[:nb * factor].reshape(nb, factor).sum(axis=1)
         disp_edges = tof_edges[::factor][:nb + 1]
@@ -442,6 +596,8 @@ class GratingDAQWindow(QtWidgets.QMainWindow):
         self.api.close()
         if self.threads:
             self.stop_run()
+        if self.epics_pub is not None:
+            self.epics_pub.close()
         for worker in (self.wn_poller, self.collector):
             if worker is not None:
                 worker.stop_event.set()

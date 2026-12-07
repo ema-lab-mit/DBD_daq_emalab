@@ -65,12 +65,20 @@ DEFAULTS = {
     "scan_velocity": 0.0005,
     "burst_velocity": 0.004,
     "stall_burst_s": 6.0,
-    "park_deadband": 0.01,               # cm^-1: do nothing inside this
+    "park_deadband": 0.03,               # cm^-1: do nothing inside this (default 0.03 per 2026-12-06 spec)
     "park_settle_wait": 12.0,            # s CONTINUOUSLY outside before a poke
     "park_nudge_min_interval": 12.0,     # s between pokes
     "park_poke": 0.0005,                 # stage units: fixed tiny poke size
     "park_poke_max": 0.002,              # escalation cap if persistently out
     "park_avg_samples": 5,               # wn averaging for the park loop
+    "lag_s": 0.75,                       # wavemeter lag (s) for lag-corrected survey spectra
+    "release_delay_ms": 18.0102,         # RFQ release delay D (ms)
+    "grating_epics": {
+        "enabled": False,
+        "prefix": "GRATING:",
+        "ca_addr": "127.0.0.1:5066",
+        "lag_s": 0.75,
+    },
 }
 
 
@@ -80,20 +88,30 @@ class RunRecorder:
     Writes from a dedicated thread draining a queue so DAQ threads never block
     on disk."""
 
-    def __init__(self, mode: str, params: dict):
+    def __init__(self, mode: str, params: dict, data_dir: str = None, stream=None):
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.dir = os.path.join(_HERE, "data", f"run_{stamp}_{mode}")
+        base_dir = data_dir if data_dir is not None else os.path.join(_HERE, "data")
+        run_name = f"run_{stamp}_{mode}"
+        candidate = os.path.join(base_dir, run_name)
+        suffix = 1
+        while os.path.exists(candidate):
+            candidate = os.path.join(base_dir, f"{run_name}_{suffix}")
+            suffix += 1
+        self.dir = candidate
+        self.run_id = os.path.basename(self.dir)
+        self.stream = stream
         os.makedirs(self.dir, exist_ok=True)
         self.events_path = os.path.join(self.dir, "events.csv")
         self.markers_path = os.path.join(self.dir, "markers.csv")
         self.meta_path = os.path.join(self.dir, "meta.json")
         self._queue = deque()
         self._lock = threading.Lock()
+        self._marker_lock = threading.Lock()
         self._stop = threading.Event()
         self.n_written = 0
 
         with open(self.meta_path, "w") as f:
-            json.dump({"mode": mode, "started": stamp, "params": params}, f, indent=2)
+            json.dump({"run_id": self.run_id, "mode": mode, "started": stamp, "params": params}, f, indent=2)
         with open(self.events_path, "w", newline="") as f:
             csv.writer(f).writerow(
                 ["wall_time", "channel", "tof_s", "wn", "sweep_dir", "bunch_id"])
@@ -107,9 +125,16 @@ class RunRecorder:
         with self._lock:
             self._queue.append(row)
 
-    def add_marker(self, label: str, value):
-        with open(self.markers_path, "a", newline="") as f:
-            csv.writer(f).writerow([time.time(), label, value])
+    def add_marker(self, label: str, value, wall_time: float = None):
+        t = time.time() if wall_time is None else float(wall_time)
+        with self._marker_lock:
+            with open(self.markers_path, "a", newline="") as f:
+                csv.writer(f).writerow([t, label, value])
+        if self.stream is not None:
+            try:
+                self.stream.add_marker(t)
+            except Exception:
+                pass
 
     def _writer_loop(self):
         while not self._stop.is_set() or self._queue:
@@ -179,7 +204,10 @@ class SharedState:
         # spikes in low-dwell bins).
         self.pending = deque()
         self.sweep_dir = 0                # -1/0/+1, published by the laser thread
-        self.gate = (0.0, self.TOF_MAX)   # ToF gate (s); selects LIVE displays
+        self.gate = (0.0, self.TOF_MAX)   # ToF species gate (s); selects LIVE displays
+        self.bg_gate = None               # Optional background ToF gate (lo_s, hi_s)
+        self.release_delay_ms = 18.0102   # RFQ release delay D (ms)
+        self.stream = None                # Optional RunStreamAggregator
         self.total_events = 0
         self.gated_events = 0
         self.start_time = time.time()
@@ -198,6 +226,10 @@ class SharedState:
         self.wn_trace = deque(maxlen=3000)
         self.rate_trace = deque(maxlen=3000)
 
+    def tof_shift_s(self) -> float:
+        """Release-delay ToF shift in seconds: (D - 18.0102 ms) * 1e-3."""
+        return (float(self.release_delay_ms) - 18.0102) * 1e-3
+
     def rebin(self, wn_lo, wn_hi, bin_width):
         n = max(2, int(round((wn_hi - wn_lo) / bin_width)))
         self.wn_edges = np.linspace(wn_lo, wn_hi, n + 1)
@@ -210,9 +242,11 @@ class SharedState:
 
     def gated_spectrum(self):
         """Gated counts per wn bin under the CURRENT gate, from all data."""
-        i0 = int(np.searchsorted(self.tof_edges, self.gate[0]) - 1)
-        i1 = int(np.searchsorted(self.tof_edges, self.gate[1]))
+        shift = self.tof_shift_s()
+        i0 = int(np.searchsorted(self.tof_edges, self.gate[0] - shift) - 1)
+        i1 = int(np.searchsorted(self.tof_edges, self.gate[1] - shift))
         i0 = max(0, i0)
+        i1 = max(i0, min(self.N_TOF, i1))
         return self.hist2d[:, i0:i1].sum(axis=1)
 
     def bin_of(self, wn):
@@ -372,6 +406,22 @@ class WnPoller(threading.Thread):
                             state.park_active = dev <= state.park_deadband
                     if state.park_active and dt_ok:
                         state.park_live_s += dt
+                stream = state.stream
+                sample_dir = state.sweep_dir
+                sample_in_band = state.park_active if state.park_target is not None else None
+                sample_stale = state.wm_stale
+            if stream is not None:
+                try:
+                    stream.add_sample(
+                        now,
+                        wn,
+                        sweep_dir=sample_dir,
+                        park_in_band=sample_in_band,
+                        dt=dt if dt_ok else self.poll,
+                        wm_stale=sample_stale,
+                    )
+                except Exception:
+                    pass
             self.stop_event.wait(self.poll)
 
 
@@ -1188,10 +1238,14 @@ class EventCollector(threading.Thread):
                     wn = state.wn
                     sweep_dir = state.sweep_dir
                     g_lo, g_hi = state.gate
+                    shift = state.tof_shift_s()
+                    stream = state.stream
+                    park_in_band = state.park_active if state.park_target is not None else None
                     # Park mode: LIVE counting only while inside the deadband.
                     # (Everything is still recorded to events.csv; wn is saved
                     # per event, so offline cuts can always be re-made.)
                     counting = (state.park_target is None) or state.park_active
+                    stream_events = [] if stream is not None else None
                     for d in data:
                         bunch, channel, tof = d[0], d[2], d[-1]
                         if channel == -1:
@@ -1199,10 +1253,13 @@ class EventCollector(threading.Thread):
                         if recorder is not None:
                             recorder.add_event(
                                 [now, channel, tof, wn, sweep_dir, bunch])
+                        if stream_events is not None:
+                            stream_events.append((now, tof, wn, sweep_dir, park_in_band))
                         if not counting:
                             continue
                         state.total_events += 1
-                        ti = np.searchsorted(state.tof_edges, tof) - 1
+                        flight_tof = tof - shift
+                        ti = np.searchsorted(state.tof_edges, flight_tof) - 1
                         if 0 <= ti < len(state.tof_hist):
                             state.tof_hist[ti] += 1
                         else:
@@ -1216,6 +1273,14 @@ class EventCollector(threading.Thread):
                         if g_lo <= tof <= g_hi:
                             state.gated_events += 1
                             self._rate_window.append(now)
+                if stream is not None and stream_events:
+                    for ev_t, ev_tof, ev_wn, ev_sd, ev_ib in stream_events:
+                        try:
+                            stream.add_event(
+                                ev_t, ev_tof, wn=ev_wn, sweep_dir=ev_sd, park_in_band=ev_ib
+                            )
+                        except Exception:
+                            pass
             # gated rate over the last 5 s
             cutoff = now - 5.0
             while self._rate_window and self._rate_window[0] < cutoff:
@@ -1226,18 +1291,25 @@ class EventCollector(threading.Thread):
 
 
 def load_grating_cfg() -> dict:
-    """DEFAULTS overlaid with control_settings.grating from the main DAQ's
-    settings.json, so both apps share one source of truth for the hardware."""
+    """DEFAULTS overlaid with control_settings.grating and grating_epics from
+    the main DAQ's settings.json, so both apps share one source of truth."""
     cfg = dict(DEFAULTS)
+    cfg["grating_epics"] = dict(DEFAULTS["grating_epics"])
     try:
         with open(os.path.join(_REPO, "settings.json")) as f:
-            g = json.load(f)["control_settings"].get("grating", {})
+            raw = json.load(f)
+        g = raw.get("control_settings", {}).get("grating", {})
         for k in ("wn_per_unit", "survey_wn_per_unit", "preferred_wn_dir", "reverse_leg_scale",
                   "wavechannel"):
             if k in g:
                 cfg[k] = g[k]
         if "wavechannel" in g:
             cfg["wm_pv"] = f"LaserLab:wavenumber_{int(g['wavechannel'])}"
+        ep = raw.get("grating_epics")
+        if isinstance(ep, dict):
+            cfg["grating_epics"].update(ep)
+            if "lag_s" in ep:
+                cfg["lag_s"] = float(ep["lag_s"])
     except Exception as e:
         print(f"[Config] settings.json not merged ({e}); using defaults")
     return cfg
